@@ -10,7 +10,9 @@ package admin
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -244,6 +246,16 @@ func (c Config) ValidatedBanRedirectURL() string {
 		return ""
 	}
 	return trimmed
+}
+
+func cloneConfig(c Config) Config {
+	if c.RoleRanks != nil {
+		c.RoleRanks = maps.Clone(c.RoleRanks)
+	}
+	if c.BanExemptPaths != nil {
+		c.BanExemptPaths = slices.Clone(c.BanExemptPaths)
+	}
+	return c
 }
 
 func (c Config) roleRank(role string) (int, bool) {

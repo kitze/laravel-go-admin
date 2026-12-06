@@ -73,7 +73,14 @@ func (m *MemoryAuditStore) Append(_ context.Context, entry AuditEntry) (AuditEnt
 	return out, nil
 }
 
-func (m *MemoryAuditStore) Query(_ context.Context, q AuditQuery, limit int) ([]AuditEntry, error) {
+func (m *MemoryAuditStore) Query(ctx context.Context, q AuditQuery, limit int) ([]AuditEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		return []AuditEntry{}, nil
+	}
+
 	m.mu.RLock()
 	matched := make([]AuditEntry, 0, len(m.entries))
 	for _, e := range m.entries {
@@ -89,9 +96,7 @@ func (m *MemoryAuditStore) Query(_ context.Context, q AuditQuery, limit int) ([]
 		if q.TargetID != "" && e.TargetID != q.TargetID {
 			continue
 		}
-		copied := e
-		copied.Snapshot = cloneMap(e.Snapshot)
-		matched = append(matched, copied)
+		matched = append(matched, e)
 	}
 	m.mu.RUnlock()
 
@@ -110,11 +115,18 @@ func (m *MemoryAuditStore) Query(_ context.Context, q AuditQuery, limit int) ([]
 	if offset >= len(matched) {
 		return []AuditEntry{}, nil
 	}
-	end := offset + limit
-	if end > len(matched) {
-		end = len(matched)
+	remaining := len(matched) - offset
+	count := limit
+	if count > remaining {
+		count = remaining
 	}
-	return matched[offset:end], nil
+	page := make([]AuditEntry, count)
+	for i := 0; i < count; i++ {
+		copied := matched[offset+i]
+		copied.Snapshot = cloneMap(copied.Snapshot)
+		page[i] = copied
+	}
+	return page, nil
 }
 
 func (m *MemoryAuditStore) Find(_ context.Context, id int64) (AuditEntry, bool, error) {
@@ -147,7 +159,7 @@ func NewAuditLog(cfg Config, store AuditStore) (*AuditLog, error) {
 	if store == nil {
 		store = NewMemoryAuditStore()
 	}
-	return &AuditLog{cfg: cfg, store: store}, nil
+	return &AuditLog{cfg: cloneConfig(cfg), store: store}, nil
 }
 
 // Record validates and appends an immutable audit log entry.
@@ -250,16 +262,53 @@ func (a *AuditLog) Find(ctx context.Context, id int64) (AuditEntry, bool, error)
 }
 
 func cloneMap(src map[string]any) map[string]any {
-	if len(src) == 0 {
+	if src == nil {
 		return map[string]any{}
 	}
-	b, err := json.Marshal(src)
-	if err != nil {
-		return map[string]any{}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return map[string]any{}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = deepCloneAny(v)
 	}
 	return out
+}
+
+func deepCloneAny(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		if val == nil {
+			return map[string]any(nil)
+		}
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = deepCloneAny(elem)
+		}
+		return out
+	case []any:
+		if val == nil {
+			return []any(nil)
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = deepCloneAny(elem)
+		}
+		return out
+	case []string:
+		if val == nil {
+			return []string(nil)
+		}
+		out := make([]string, len(val))
+		copy(out, val)
+		return out
+	case []byte:
+		if val == nil {
+			return []byte(nil)
+		}
+		out := make([]byte, len(val))
+		copy(out, val)
+		return out
+	case *time.Time:
+		return cloneTimePtr(val)
+	default:
+		return v
+	}
 }

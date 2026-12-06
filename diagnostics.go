@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"math"
 	"os"
 	"runtime"
 	"sort"
@@ -292,17 +293,28 @@ func SummarizeOpsOverview(subscriptions []SubscriptionMetricRow, flaggedOrders [
 
 		curr := strings.ToUpper(strings.TrimSpace(row.PaidCurrency))
 		if row.PaidAmount != nil && *row.PaidAmount >= 0 && curr != "" {
+			amt := *row.PaidAmount
 			entry, ok := revMap[curr]
-			if !ok {
+			cat := strings.TrimSpace(row.Category)
+			if ok {
+				if amt > math.MaxInt64-entry.Total {
+					unverified++
+					continue
+				}
+				if cat != "" && entry.ByCategory != nil && amt > math.MaxInt64-entry.ByCategory[cat] {
+					unverified++
+					continue
+				}
+			} else {
 				entry = &CurrencyRevenue{Currency: curr}
 				revMap[curr] = entry
 			}
-			entry.Total += *row.PaidAmount
-			if cat := strings.TrimSpace(row.Category); cat != "" {
+			entry.Total += amt
+			if cat != "" {
 				if entry.ByCategory == nil {
 					entry.ByCategory = make(map[string]int64)
 				}
-				entry.ByCategory[cat] += *row.PaidAmount
+				entry.ByCategory[cat] += amt
 			}
 		} else {
 			unverified++

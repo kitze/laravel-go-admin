@@ -93,7 +93,7 @@ func NewImpersonationManager(cfg Config) (*ImpersonationManager, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &ImpersonationManager{cfg: cfg}, nil
+	return &ImpersonationManager{cfg: cloneConfig(cfg)}, nil
 }
 
 func (m *ImpersonationManager) nowTime(override *time.Time) time.Time {
@@ -140,15 +140,11 @@ func (m *ImpersonationManager) StartImpersonation(
 		}
 	}
 
-	// Enforce role hierarchy if roles are provided.
+	// Enforce role hierarchy if roles are provided (fail closed on unknown/missing roles).
 	if opt.adminRole != "" || opt.targetRole != "" {
 		adminRank, adminKnown := m.cfg.roleRank(opt.adminRole)
 		targetRank, targetKnown := m.cfg.roleRank(opt.targetRole)
-		if !adminKnown || !targetKnown {
-			if strings.EqualFold(opt.adminRole, opt.targetRole) {
-				return ImpersonationRecord{}, ErrHigherRoleTarget
-			}
-		} else if targetRank >= adminRank {
+		if !adminKnown || !targetKnown || targetRank >= adminRank {
 			return ImpersonationRecord{}, ErrHigherRoleTarget
 		}
 	}
@@ -205,9 +201,14 @@ func (m *ImpersonationManager) StopImpersonation(sess *session.Session, opts ...
 	now := m.nowTime(opt.now)
 	rec, ok := readImpersonationRecord(sess, key)
 	var active *ImpersonationRecord
-	if ok && rec.isStructurallyValid() && rec.IsActive(now) {
-		copied := rec
-		active = &copied
+	if ok && rec.isStructurallyValid() {
+		if rec.IsActive(now) {
+			copied := rec
+			active = &copied
+		} else {
+			// Expired impersonation: fail closed by clearing target auth identity too.
+			m.clearExpiredImpersonatedIdentity(sess, rec)
+		}
 	}
 
 	sess.Forget(key)
@@ -231,11 +232,28 @@ func (m *ImpersonationManager) activeAt(sess *session.Session, now time.Time) *I
 		return nil
 	}
 	rec, ok := readImpersonationRecord(sess, key)
-	if !ok || !rec.isStructurallyValid() || !rec.IsActive(now) {
+	if !ok || !rec.isStructurallyValid() {
 		sess.Forget(key)
 		return nil
 	}
+	if !rec.IsActive(now) {
+		m.clearExpiredImpersonatedIdentity(sess, rec)
+		sess.Forget(key)
+		sess.Regenerate()
+		sess.RegenerateToken()
+		return nil
+	}
 	return &rec
+}
+
+func (m *ImpersonationManager) clearExpiredImpersonatedIdentity(sess *session.Session, rec ImpersonationRecord) {
+	userKey := m.cfg.SessionUserIDKey
+	if userKey == "" {
+		userKey = DefaultSessionUserIDKey
+	}
+	if sess.Exists(userKey) && ExtractSessionUserID(sess, userKey) == rec.TargetID {
+		sess.Forget(userKey)
+	}
 }
 
 // Banner builds the Inertia/UI-ready ImpersonationBanner state for sess.

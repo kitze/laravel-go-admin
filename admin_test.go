@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -355,5 +356,206 @@ func TestBanMiddlewareLaravelRoutesDiagnosticsAndOpsOverview(t *testing.T) {
 	if ov.Subscriptions != 3 || ov.UnverifiedAmounts != 1 || ov.OldestSync == nil || *ov.OldestSync != 500 ||
 		len(ov.Revenue) != 1 || ov.Revenue[0].Total != 7800 || len(ov.FlaggedOrders) != 1 || ov.FlaggedOrders[0].OrderID != "ord_new" {
 		t.Fatalf("unexpected OpsOverview: %+v", ov)
+	}
+}
+
+type failingActorUserStore struct {
+	*admin.MemoryUserStore
+	failActorID string
+}
+
+func (f *failingActorUserStore) FindUser(ctx context.Context, userID string) (admin.User, bool, error) {
+	if userID == f.failActorID {
+		return admin.User{}, false, errors.New("db unavailable")
+	}
+	return f.MemoryUserStore.FindUser(ctx, userID)
+}
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	// 1. Impersonation WithRoles fails closed on unknown or empty roles.
+	sess := session.New("sess_audit_1", nil)
+	for _, tc := range [][2]string{
+		{"", "owner"},
+		{"staff", "superadmin"},
+		{"admin", "unknown_super"},
+	} {
+		if _, err := admin.StartImpersonation(sess, "a1", "u1", admin.WithRoles(tc[0], tc[1]), admin.WithNow(now)); !errors.Is(err, admin.ErrHigherRoleTarget) {
+			t.Fatalf("WithRoles(%q, %q) err = %v, want ErrHigherRoleTarget", tc[0], tc[1], err)
+		}
+	}
+
+	// 2. Expired impersonation clears target SessionUserIDKey (fail closed) on Banner/ActiveImpersonation.
+	cfgImp := admin.DefaultConfig()
+	curTime := now
+	cfgImp.Now = func() time.Time { return curTime }
+	mgr, err := admin.NewImpersonationManager(cfgImp)
+	if err != nil {
+		t.Fatalf("NewImpersonationManager: %v", err)
+	}
+	if _, err := mgr.StartImpersonation(sess, "admin_1", "target_u1", admin.WithRoles("admin", "user"), admin.WithTTL(2*time.Minute)); err != nil {
+		t.Fatalf("StartImpersonation: %v", err)
+	}
+	sess.Put(admin.DefaultSessionUserIDKey, "target_u1")
+	beforeExpiredID := sess.ID()
+	curTime = now.Add(5 * time.Minute)
+	if banner := mgr.Banner(sess); banner.Active {
+		t.Fatalf("expected inactive banner after expiry")
+	}
+	if gotUID := admin.ExtractSessionUserID(sess, admin.DefaultSessionUserIDKey); gotUID != "" {
+		t.Fatalf("expired impersonation left session logged in as %q", gotUID)
+	}
+	if sess.ID() == beforeExpiredID {
+		t.Fatalf("expected session regeneration when clearing expired impersonation")
+	}
+
+	// 3. SetUserRole fails closed on actor lookup error, unknown roles, and invalid audit reason.
+	baseUsers := admin.NewMemoryUserStore(
+		admin.User{ID: "owner_1", Role: "owner", Plan: "enterprise", CreatedAt: now},
+		admin.User{ID: "admin_1", Role: "admin", Plan: "pro", CreatedAt: now},
+		admin.User{ID: "u_1", Role: "user", Plan: "free", CreatedAt: now},
+	)
+	errUsers := &failingActorUserStore{MemoryUserStore: baseUsers, failActorID: "admin_1"}
+	errCfg := admin.DefaultConfig()
+	errCfg.UserStore = errUsers
+	errCfg.Now = func() time.Time { return now }
+	errSvc, _ := admin.NewService(errCfg)
+	if _, err := errSvc.SetUserRole(ctx, "admin_1", "owner_1", "user", "attack"); err == nil {
+		t.Fatalf("SetUserRole must not succeed when actor lookup fails")
+	}
+	if got, _, _ := baseUsers.FindUser(ctx, "owner_1"); got.Role != "owner" {
+		t.Fatalf("owner_1 role mutated on lookup error: %+v", got)
+	}
+
+	// Standard service checks: unknown role, oversized reason rejected before mutation, ban hierarchy/self-ban.
+	curSvcTime := now
+	svcCfg := admin.DefaultConfig()
+	svcCfg.UserStore = baseUsers
+	svcCfg.Now = func() time.Time { return curSvcTime }
+	svc, _ := admin.NewService(svcCfg)
+
+	if _, err := svc.SetUserRole(ctx, "admin_1", "u_1", "custom_unranked", "ok"); !errors.Is(err, admin.ErrHigherRoleTarget) {
+		t.Fatalf("unknown newRole err = %v, want ErrHigherRoleTarget", err)
+	}
+	if _, err := svc.SetUserRole(ctx, "admin_1", "u_1", "moderator", strings.Repeat("x", 1001)); !errors.Is(err, admin.ErrInvalidInput) {
+		t.Fatalf("oversized reason err = %v, want ErrInvalidInput", err)
+	}
+	if got, _, _ := baseUsers.FindUser(ctx, "u_1"); got.Role != "user" {
+		t.Fatalf("u_1 role mutated despite oversized reason: %+v", got)
+	}
+	if _, err := svc.BanUser(ctx, "admin_1", "owner_1", "coup", nil); !errors.Is(err, admin.ErrHigherRoleTarget) {
+		t.Fatalf("admin banning owner err = %v, want ErrHigherRoleTarget", err)
+	}
+	if _, err := svc.BanUser(ctx, "admin_1", "admin_1", "self", nil); !errors.Is(err, admin.ErrForbidden) {
+		t.Fatalf("self-ban err = %v, want ErrForbidden", err)
+	}
+
+	// 4. Timed ban expiry reconciles UserStore ban projection.
+	if _, err := svc.BanUserFor(ctx, "admin_1", "u_1", "temp", time.Minute); err != nil {
+		t.Fatalf("BanUserFor: %v", err)
+	}
+	if u, _, _ := baseUsers.FindUser(ctx, "u_1"); !u.Banned {
+		t.Fatalf("expected u_1 banned in UserStore")
+	}
+	curSvcTime = now.Add(2 * time.Minute)
+	chk, err := svc.CheckBan(ctx, "u_1")
+	if err != nil || chk.Status != admin.BanExpiredCleared {
+		t.Fatalf("CheckBan after expiry = (%+v, %v)", chk, err)
+	}
+	if u, _, _ := baseUsers.FindUser(ctx, "u_1"); u.Banned {
+		t.Fatalf("expected expired ban to clear UserStore projection too")
+	}
+
+	// 5. Config() clones RoleRanks and BanExemptPaths (no live aliasing).
+	cfgCopy := svc.Config()
+	cfgCopy.RoleRanks["user"] = 999
+	cfgCopy.BanExemptPaths[0] = "/hacked"
+	if svc.Config().RoleRanks["user"] != 0 || svc.Config().BanExemptPaths[0] != "/logout" {
+		t.Fatalf("Config() leaked live mutable map/slice")
+	}
+
+	// 6. Empty Metadata map isolation & exact int64 (> 2^53) preservation in Metadata & Audit snapshots.
+	const bigInt64 int64 = 9007199254740993
+	emptyMeta := map[string]any{}
+	baseUsers.PutUser(admin.User{ID: "u_meta", Role: "user", Metadata: emptyMeta})
+	emptyMeta["mutated"] = true
+	gotMetaUser, _, _ := baseUsers.FindUser(ctx, "u_meta")
+	if _, leaked := gotMetaUser.Metadata["mutated"]; leaked {
+		t.Fatalf("PutUser aliased caller's empty Metadata map")
+	}
+	baseUsers.PutUser(admin.User{ID: "u_big", Role: "user", Metadata: map[string]any{"ext": bigInt64}})
+	gotBigUser, _, _ := baseUsers.FindUser(ctx, "u_big")
+	if v, ok := gotBigUser.Metadata["ext"].(int64); !ok || v != bigInt64 {
+		t.Fatalf("User.Metadata corrupted big int64: got %T %v", gotBigUser.Metadata["ext"], gotBigUser.Metadata["ext"])
+	}
+	recEntry, err := svc.RecordAudit(ctx, admin.NewAuditEntry{
+		ActorID:    "admin_1",
+		Action:     "test.bigint",
+		TargetType: "user",
+		TargetID:   "u_big",
+		Snapshot:   map[string]any{"externalId": bigInt64},
+	})
+	if err != nil {
+		t.Fatalf("RecordAudit: %v", err)
+	}
+	if v, ok := recEntry.Snapshot["externalId"].(int64); !ok || v != bigInt64 {
+		t.Fatalf("Audit snapshot corrupted big int64: got %T %v", recEntry.Snapshot["externalId"], recEntry.Snapshot["externalId"])
+	}
+
+	// 7. MemoryAuditStore.Query handles negative and overflowing limits safely.
+	memAudit := admin.NewMemoryAuditStore()
+	_, _ = memAudit.Append(ctx, admin.AuditEntry{ActorID: "a", Action: "x", TargetType: "u", TargetID: "1", CreatedAt: now})
+	_, _ = memAudit.Append(ctx, admin.AuditEntry{ActorID: "a", Action: "x", TargetType: "u", TargetID: "2", CreatedAt: now.Add(time.Second)})
+	if res, err := memAudit.Query(ctx, admin.AuditQuery{}, -1); err != nil || len(res) != 0 {
+		t.Fatalf("negative limit query = (%v, %v), want empty", res, err)
+	}
+	if res, err := memAudit.Query(ctx, admin.AuditQuery{Offset: 1}, math.MaxInt); err != nil || len(res) != 1 {
+		t.Fatalf("overflow limit query = (%d, %v), want 1", len(res), err)
+	}
+
+	// 8. UserSearchQuery.Offset() saturates on overflow.
+	hugeQ := admin.UserSearchQuery{Page: math.MaxInt, PerPage: 2}.Normalize(25, 200)
+	if off := hugeQ.Offset(); off != math.MaxInt {
+		t.Fatalf("Offset() overflow = %d, want MaxInt", off)
+	}
+
+	// 9. SummarizeOpsOverview prevents int64 overflow wrap.
+	maxAmt, oneAmt := int64(math.MaxInt64), int64(1)
+	ov := admin.SummarizeOpsOverview([]admin.SubscriptionMetricRow{
+		{Category: "pro", PaidAmount: &maxAmt, PaidCurrency: "USD", Active: true},
+		{Category: "pro", PaidAmount: &oneAmt, PaidCurrency: "USD", Active: true},
+	}, nil)
+	if len(ov.Revenue) != 1 || ov.Revenue[0].Total != math.MaxInt64 || ov.UnverifiedAmounts != 1 {
+		t.Fatalf("SummarizeOpsOverview overflow handling failed: %+v", ov)
+	}
+
+	// 10. BanRedirectURL with #fragment doesn't loop, and path traversal doesn't bypass exempt prefix.
+	banStore := admin.NewMemoryBanStore()
+	_ = banStore.SetBan(ctx, admin.BanRecord{UserID: "u_ban", Banned: true, BanReason: "spam"}, now)
+	mwCfg := admin.DefaultConfig()
+	mwCfg.BanRedirectURL = "/banned#details"
+	mwCfg.BanExemptPaths = []string{"/support/*"}
+	mwCfg.Now = func() time.Time { return now }
+	mw := admin.NewEnforceUserBan(banStore, mwCfg).WithUserIDResolver(func(*web.Request) (string, error) {
+		return "u_ban", nil
+	})
+	allowed := false
+	mw.Handle(web.NewRequest(httptest.NewRequest(http.MethodGet, "/banned", nil)), func(*web.Request) *web.Response {
+		allowed = true
+		return web.Text("ok")
+	})
+	if !allowed {
+		t.Fatalf("/banned should be exempt for BanRedirectURL='/banned#details'")
+	}
+	traversalPassed := false
+	resp := mw.Handle(web.NewRequest(httptest.NewRequest(http.MethodGet, "/support/../dashboard", nil)), func(*web.Request) *web.Response {
+		traversalPassed = true
+		return web.Text("ok")
+	})
+	if traversalPassed || resp.Status == http.StatusOK {
+		t.Fatalf("path traversal /support/../dashboard bypassed ban middleware!")
 	}
 }

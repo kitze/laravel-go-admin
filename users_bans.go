@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,12 +73,16 @@ func (q UserSearchQuery) Normalize(defaultPerPage, maxPerPage int) UserSearchQue
 	return q
 }
 
-// Offset returns the 0-based SQL/slice offset for this normalized query.
+// Offset returns the 0-based SQL/slice offset for this normalized query, saturating on overflow.
 func (q UserSearchQuery) Offset() int {
-	if q.Page <= 1 {
+	if q.Page <= 1 || q.PerPage <= 0 {
 		return 0
 	}
-	return (q.Page - 1) * q.PerPage
+	pages := q.Page - 1
+	if pages > math.MaxInt/q.PerPage {
+		return math.MaxInt
+	}
+	return pages * q.PerPage
 }
 
 // UserPage is a paginated slice of admin User records.
@@ -213,6 +220,46 @@ func (m *MemoryUserStore) SearchUsers(_ context.Context, rawQuery UserSearchQuer
 		HasPrev:   page > 1,
 		HasNext:   page < pageCount,
 	}, nil
+}
+
+// AtomicRoleUpdater is an optional UserStore extension that verifies actor/target
+// role hierarchy and updates the target's role atomically under a single lock/transaction.
+type AtomicRoleUpdater interface {
+	UpdateUserRoleChecked(
+		ctx context.Context,
+		actorID, targetID, newRole string,
+		now time.Time,
+		roleRank func(string) (int, bool),
+	) (previousRole string, updated User, err error)
+}
+
+func (m *MemoryUserStore) UpdateUserRoleChecked(
+	_ context.Context,
+	actorID, targetID, newRole string,
+	now time.Time,
+	roleRank func(string) (int, bool),
+) (string, User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target, ok := m.users[targetID]
+	if !ok {
+		return "", User{}, ErrNotFound
+	}
+	if actor, actorFound := m.users[actorID]; actorFound && roleRank != nil {
+		actorRank, aOk := roleRank(actor.Role)
+		targetRank, tOk := roleRank(target.Role)
+		newRank, nOk := roleRank(newRole)
+		if !aOk || !tOk || !nOk || targetRank >= actorRank || newRank > actorRank {
+			return "", User{}, ErrHigherRoleTarget
+		}
+	}
+
+	prevRole := target.Role
+	target.Role = newRole
+	target.UpdatedAt = now
+	m.users[targetID] = target
+	return prevRole, cloneUser(target), nil
 }
 
 func (m *MemoryUserStore) UpdateUserRole(_ context.Context, userID, role string, now time.Time) (User, error) {
@@ -411,6 +458,7 @@ func ExtractSessionUserID(sess *session.Session, key string) string {
 type EnforceUserBan struct {
 	store            BanStore
 	resolver         func(r *web.Request) (string, error)
+	onExpired        func(ctx context.Context, userID string, now time.Time)
 	sessionUserIDKey string
 	exemptPaths      []string
 	redirectURL      string
@@ -494,9 +542,13 @@ func (m *EnforceUserBan) Handle(r *web.Request, next web.Next) *web.Response {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	check, err := m.store.CheckBan(r, userID, nowFn())
+	now := nowFn()
+	check, err := m.store.CheckBan(r, userID, now)
 	if err != nil {
 		return web.Fail(err)
+	}
+	if check.Status == BanExpiredCleared && m.onExpired != nil {
+		m.onExpired(r, userID, now)
 	}
 	if check.IsAllowed() || check.Record == nil {
 		return next(r)
@@ -507,8 +559,8 @@ func (m *EnforceUserBan) Handle(r *web.Request, next web.Next) *web.Response {
 func (m *EnforceUserBan) isExempt(requestPath string) bool {
 	norm := normalizePath(requestPath)
 	if m.redirectURL != "" {
-		redirPath, _, _ := strings.Cut(m.redirectURL, "?")
-		if pathMatches(norm, redirPath) {
+		redirPath := extractRedirectPath(m.redirectURL)
+		if redirPath != "" && pathMatches(norm, redirPath) {
 			return true
 		}
 	}
@@ -518,6 +570,15 @@ func (m *EnforceUserBan) isExempt(requestPath string) bool {
 		}
 	}
 	return false
+}
+
+func extractRedirectPath(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Path != "" {
+		return u.Path
+	}
+	p, _, _ := strings.Cut(raw, "#")
+	p, _, _ = strings.Cut(p, "?")
+	return p
 }
 
 func (m *EnforceUserBan) rejectedResponse(r *web.Request, rec BanRecord) *web.Response {
@@ -545,10 +606,17 @@ func (m *EnforceUserBan) rejectedResponse(r *web.Request, rec BanRecord) *web.Re
 
 func normalizePath(p string) string {
 	trimmed := strings.TrimSpace(p)
-	if trimmed == "/" {
+	if trimmed == "" || trimmed == "/" {
 		return "/"
 	}
-	return strings.TrimRight(trimmed, "/")
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" {
+		return "/"
+	}
+	return strings.TrimRight(cleaned, "/")
 }
 
 func pathMatches(normalizedReqPath, pattern string) bool {
@@ -576,14 +644,8 @@ func cloneTimePtr(t *time.Time) *time.Time {
 
 func cloneUser(u User) User {
 	u.BanExpiresAt = cloneTimePtr(u.BanExpiresAt)
-	if len(u.Metadata) > 0 {
-		b, err := json.Marshal(u.Metadata)
-		if err == nil {
-			var copied map[string]any
-			if json.Unmarshal(b, &copied) == nil {
-				u.Metadata = copied
-			}
-		}
+	if u.Metadata != nil {
+		u.Metadata = cloneMap(u.Metadata)
 	}
 	return u
 }

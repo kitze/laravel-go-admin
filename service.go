@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 type Service struct {
 	configure     []func(*Config)
 	mu            sync.RWMutex
+	banMu         sync.Mutex
 	cfg           Config
 	users         UserStore
 	bans          BanStore
@@ -72,7 +74,7 @@ func (s *Service) init(cfg Config, envLookup func(string) (string, bool)) error 
 	}
 
 	s.mu.Lock()
-	s.cfg = cfg
+	s.cfg = cloneConfig(cfg)
 	s.users = users
 	s.bans = bans
 	s.audit = audit
@@ -133,10 +135,10 @@ func (s *Service) snapshot() (Config, UserStore, BanStore, *AuditLog, *Impersona
 	return s.cfg, s.users, s.bans, s.audit, s.impersonation, s.diagnostics, nowFn
 }
 
-// Config returns the active admin Config.
+// Config returns a copy of the active admin Config.
 func (s *Service) Config() Config {
 	cfg, _, _, _, _, _, _ := s.snapshot()
-	return cfg
+	return cloneConfig(cfg)
 }
 
 // Users returns the underlying UserStore.
@@ -172,7 +174,29 @@ func (s *Service) Diagnostics() *Diagnostics {
 // BanMiddleware constructs an EnforceUserBan Laravel middleware backed by this Service's BanStore and Config.
 func (s *Service) BanMiddleware() *EnforceUserBan {
 	cfg, _, bans, _, _, _, _ := s.snapshot()
-	return NewEnforceUserBan(bans, cfg)
+	mw := NewEnforceUserBan(bans, cfg)
+	mw.onExpired = func(ctx context.Context, userID string, now time.Time) {
+		s.reconcileExpiredBan(ctx, userID, now)
+	}
+	return mw
+}
+
+func (s *Service) reconcileExpiredBan(ctx context.Context, userID string, now time.Time) {
+	_, users, bans, _, _, _, _ := s.snapshot()
+	if users == nil || bans == nil {
+		return
+	}
+	s.banMu.Lock()
+	defer s.banMu.Unlock()
+	// Re-check current ban state under banMu so an expiry cleanup cannot clobber a newer ban.
+	rec, ok, err := bans.GetBan(ctx, userID)
+	if err != nil {
+		return
+	}
+	if ok && rec.IsActive(now) {
+		return
+	}
+	_, _ = users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now)
 }
 
 // User search & mutations ------------------------------------------------------------------------
@@ -181,6 +205,25 @@ func (s *Service) BanMiddleware() *EnforceUserBan {
 func (s *Service) SearchUsers(ctx context.Context, query UserSearchQuery) (UserPage, error) {
 	_, users, _, _, _, _, _ := s.snapshot()
 	return users.SearchUsers(ctx, query)
+}
+
+func checkActorOverTarget(ctx context.Context, cfg Config, users UserStore, actorID string, target User) error {
+	if users == nil {
+		return nil
+	}
+	actor, actorFound, err := users.FindUser(ctx, actorID)
+	if err != nil {
+		return err
+	}
+	if !actorFound {
+		return nil
+	}
+	actorRank, aOk := cfg.roleRank(actor.Role)
+	targetRank, tOk := cfg.roleRank(target.Role)
+	if !aOk || !tOk || targetRank >= actorRank {
+		return ErrHigherRoleTarget
+	}
+	return nil
 }
 
 // SetUserRole updates targetID's role, enforces role-hierarchy safety when actor exists in UserStore,
@@ -196,49 +239,72 @@ func (s *Service) SetUserRole(ctx context.Context, actorID, targetID, newRole, r
 	if err := validateStrictID("role", newRole, 64); err != nil {
 		return User{}, err
 	}
+	cleanReason, err := validateOptionalReason("reason", reason)
+	if err != nil {
+		return User{}, err
+	}
 	if actorID == targetID {
 		return User{}, &Error{Kind: ErrKindForbidden, Message: "administrators cannot modify their own role"}
 	}
 
-	target, ok, err := users.FindUser(ctx, targetID)
-	if err != nil {
-		return User{}, err
-	}
-	if !ok {
-		return User{}, ErrNotFound
-	}
-	if actor, actorFound, err := users.FindUser(ctx, actorID); err == nil && actorFound {
-		if actorRank, aOk := cfg.roleRank(actor.Role); aOk {
-			if targetRank, tOk := cfg.roleRank(target.Role); tOk && targetRank >= actorRank {
-				return User{}, ErrHigherRoleTarget
-			}
-			if newRank, nOk := cfg.roleRank(newRole); nOk && newRank > actorRank {
+	cleanRole := strings.TrimSpace(newRole)
+	now := nowFn()
+
+	var (
+		prevRole string
+		updated  User
+	)
+	if atomicStore, ok := users.(AtomicRoleUpdater); ok {
+		prevRole, updated, err = atomicStore.UpdateUserRoleChecked(ctx, actorID, targetID, cleanRole, now, cfg.roleRank)
+		if err != nil {
+			return User{}, err
+		}
+	} else {
+		target, ok, err := users.FindUser(ctx, targetID)
+		if err != nil {
+			return User{}, err
+		}
+		if !ok {
+			return User{}, ErrNotFound
+		}
+		actor, actorFound, err := users.FindUser(ctx, actorID)
+		if err != nil {
+			return User{}, err
+		}
+		if actorFound {
+			actorRank, aOk := cfg.roleRank(actor.Role)
+			targetRank, tOk := cfg.roleRank(target.Role)
+			newRank, nOk := cfg.roleRank(cleanRole)
+			if !aOk || !tOk || !nOk || targetRank >= actorRank || newRank > actorRank {
 				return User{}, ErrHigherRoleTarget
 			}
 		}
+		prevRole = target.Role
+		updated, err = users.UpdateUserRole(ctx, targetID, cleanRole, now)
+		if err != nil {
+			return User{}, err
+		}
 	}
 
-	updated, err := users.UpdateUserRole(ctx, targetID, strings.TrimSpace(newRole), nowFn())
-	if err != nil {
-		return User{}, err
-	}
-	_, _ = audit.Record(ctx, NewAuditEntry{
+	if _, err := audit.Record(ctx, NewAuditEntry{
 		ActorID:    actorID,
 		Action:     "user.role.update",
 		TargetType: "user",
 		TargetID:   targetID,
-		Reason:     reason,
+		Reason:     cleanReason,
 		Snapshot: map[string]any{
-			"previousRole": target.Role,
+			"previousRole": prevRole,
 			"newRole":      updated.Role,
 		},
-	})
+	}); err != nil {
+		return updated, err
+	}
 	return updated, nil
 }
 
 // SetUserPlan updates targetID's subscription plan and appends an immutable audit log entry.
 func (s *Service) SetUserPlan(ctx context.Context, actorID, targetID, newPlan, reason string) (User, error) {
-	_, users, _, audit, _, _, nowFn := s.snapshot()
+	cfg, users, _, audit, _, _, nowFn := s.snapshot()
 	if err := validateStrictID("actor_id", actorID, maxIDLen); err != nil {
 		return User{}, err
 	}
@@ -248,6 +314,10 @@ func (s *Service) SetUserPlan(ctx context.Context, actorID, targetID, newPlan, r
 	if err := validateStrictID("plan", newPlan, 64); err != nil {
 		return User{}, err
 	}
+	cleanReason, err := validateOptionalReason("reason", reason)
+	if err != nil {
+		return User{}, err
+	}
 
 	target, ok, err := users.FindUser(ctx, targetID)
 	if err != nil {
@@ -256,31 +326,46 @@ func (s *Service) SetUserPlan(ctx context.Context, actorID, targetID, newPlan, r
 	if !ok {
 		return User{}, ErrNotFound
 	}
+	if actorID != targetID {
+		if err := checkActorOverTarget(ctx, cfg, users, actorID, target); err != nil {
+			return User{}, err
+		}
+	}
 
 	updated, err := users.UpdateUserPlan(ctx, targetID, strings.TrimSpace(newPlan), nowFn())
 	if err != nil {
 		return User{}, err
 	}
-	_, _ = audit.Record(ctx, NewAuditEntry{
+	if _, err := audit.Record(ctx, NewAuditEntry{
 		ActorID:    actorID,
 		Action:     "user.plan.update",
 		TargetType: "user",
 		TargetID:   targetID,
-		Reason:     reason,
+		Reason:     cleanReason,
 		Snapshot: map[string]any{
 			"previousPlan": target.Plan,
 			"newPlan":      updated.Plan,
 		},
-	})
+	}); err != nil {
+		return updated, err
+	}
 	return updated, nil
 }
 
 // BanUser bans targetID permanently (expiresAt == nil) or until expiresAt, syncs UserStore if present,
-// and records an immutable audit entry when actorID is non-empty.
+// enforces self-ban and role-hierarchy safety when actorID is present, and records an immutable audit entry.
 func (s *Service) BanUser(ctx context.Context, actorID, targetID, reason string, expiresAt *time.Time) (BanRecord, error) {
-	_, users, bans, audit, _, _, nowFn := s.snapshot()
+	cfg, users, bans, audit, _, _, nowFn := s.snapshot()
 	if err := validateStrictID("user_id", targetID, maxIDLen); err != nil {
 		return BanRecord{}, err
+	}
+	if actorID != "" {
+		if err := validateStrictID("actor_id", actorID, maxIDLen); err != nil {
+			return BanRecord{}, err
+		}
+		if actorID == targetID {
+			return BanRecord{}, &Error{Kind: ErrKindForbidden, Message: "administrators cannot ban themselves"}
+		}
 	}
 	cleanReason, err := validateOptionalReason("ban_reason", reason)
 	if err != nil {
@@ -290,6 +375,18 @@ func (s *Service) BanUser(ctx context.Context, actorID, targetID, reason string,
 		return BanRecord{}, invalidInput("ban_expires_at must be a positive timestamp")
 	}
 
+	if actorID != "" && users != nil {
+		target, found, err := users.FindUser(ctx, targetID)
+		if err != nil {
+			return BanRecord{}, err
+		}
+		if found {
+			if err := checkActorOverTarget(ctx, cfg, users, actorID, target); err != nil {
+				return BanRecord{}, err
+			}
+		}
+	}
+
 	now := nowFn()
 	rec := BanRecord{
 		UserID:       targetID,
@@ -297,25 +394,34 @@ func (s *Service) BanUser(ctx context.Context, actorID, targetID, reason string,
 		BanReason:    cleanReason,
 		BanExpiresAt: cloneTimePtr(expiresAt),
 	}
-	if err := bans.SetBan(ctx, rec, now); err != nil {
+
+	s.banMu.Lock()
+	err = bans.SetBan(ctx, rec, now)
+	if err == nil && users != nil {
+		if _, syncErr := users.UpdateUserBan(ctx, rec, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+			err = syncErr
+		}
+	}
+	s.banMu.Unlock()
+	if err != nil {
 		return BanRecord{}, err
 	}
-	if users != nil {
-		_, _ = users.UpdateUserBan(ctx, rec, now)
-	}
+
 	if actorID != "" {
 		snap := map[string]any{"banned": true}
 		if expiresAt != nil {
 			snap["expiresAt"] = expiresAt.Unix()
 		}
-		_, _ = audit.Record(ctx, NewAuditEntry{
+		if _, err := audit.Record(ctx, NewAuditEntry{
 			ActorID:    actorID,
 			Action:     "user.ban",
 			TargetType: "user",
 			TargetID:   targetID,
 			Reason:     cleanReason,
 			Snapshot:   snap,
-		})
+		}); err != nil {
+			return rec, err
+		}
 	}
 	return rec, nil
 }
@@ -332,37 +438,80 @@ func (s *Service) BanUserFor(ctx context.Context, actorID, targetID, reason stri
 
 // UnbanUser lifts any active ban on targetID and records an audit entry when actorID is non-empty.
 func (s *Service) UnbanUser(ctx context.Context, actorID, targetID, reason string) error {
-	_, users, bans, audit, _, _, nowFn := s.snapshot()
+	cfg, users, bans, audit, _, _, nowFn := s.snapshot()
 	if err := validateStrictID("user_id", targetID, maxIDLen); err != nil {
 		return err
 	}
-	now := nowFn()
-	if err := bans.ClearBan(ctx, targetID, now); err != nil {
+	if actorID != "" {
+		if err := validateStrictID("actor_id", actorID, maxIDLen); err != nil {
+			return err
+		}
+		if actorID == targetID {
+			return &Error{Kind: ErrKindForbidden, Message: "administrators cannot unban themselves"}
+		}
+	}
+	cleanReason, err := validateOptionalReason("reason", reason)
+	if err != nil {
 		return err
 	}
-	if users != nil {
-		_, _ = users.UpdateUserBan(ctx, BanRecord{UserID: targetID, Banned: false}, now)
+
+	if actorID != "" && users != nil {
+		target, found, err := users.FindUser(ctx, targetID)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := checkActorOverTarget(ctx, cfg, users, actorID, target); err != nil {
+				return err
+			}
+		}
 	}
+
+	now := nowFn()
+	s.banMu.Lock()
+	err = bans.ClearBan(ctx, targetID, now)
+	if err == nil && users != nil {
+		if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: targetID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+			err = syncErr
+		}
+	}
+	s.banMu.Unlock()
+	if err != nil {
+		return err
+	}
+
 	if actorID != "" {
-		_, _ = audit.Record(ctx, NewAuditEntry{
+		if _, err := audit.Record(ctx, NewAuditEntry{
 			ActorID:    actorID,
 			Action:     "user.unban",
 			TargetType: "user",
 			TargetID:   targetID,
-			Reason:     reason,
+			Reason:     cleanReason,
 			Snapshot:   map[string]any{"banned": false},
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// CheckBan checks whether userID is banned, automatically clearing expired timed bans.
+// CheckBan checks whether userID is banned, automatically clearing expired timed bans
+// and reconciling the UserStore ban projection when an expired ban is cleared.
 func (s *Service) CheckBan(ctx context.Context, userID string) (BanCheck, error) {
-	_, _, bans, _, _, _, nowFn := s.snapshot()
+	_, users, bans, _, _, _, nowFn := s.snapshot()
 	if err := validateStrictID("user_id", userID, maxIDLen); err != nil {
 		return BanCheck{}, err
 	}
-	return bans.CheckBan(ctx, userID, nowFn())
+	now := nowFn()
+	s.banMu.Lock()
+	check, err := bans.CheckBan(ctx, userID, now)
+	if err == nil && check.Status == BanExpiredCleared && users != nil {
+		if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+			err = syncErr
+		}
+	}
+	s.banMu.Unlock()
+	return check, err
 }
 
 // Impersonation / Audit / Diagnostics delegates --------------------------------------------------
