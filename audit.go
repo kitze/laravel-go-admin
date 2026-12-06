@@ -1,0 +1,265 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"sync"
+	"time"
+)
+
+// AuditEntry is an immutable admin audit log record.
+type AuditEntry struct {
+	ID         int64          `json:"id"`
+	ActorID    string         `json:"actorId"`
+	Action     string         `json:"action"`
+	TargetType string         `json:"targetType"`
+	TargetID   string         `json:"targetId"`
+	Reason     string         `json:"reason,omitempty"`
+	Snapshot   map[string]any `json:"snapshot"`
+	CreatedAt  time.Time      `json:"createdAt"`
+}
+
+// NewAuditEntry is the input payload for appending a new immutable audit log entry.
+type NewAuditEntry struct {
+	ActorID    string
+	Action     string
+	TargetType string
+	TargetID   string
+	Reason     string
+	Snapshot   map[string]any
+}
+
+// AuditQuery specifies filter and pagination criteria for querying audit log entries.
+type AuditQuery struct {
+	ActorID    string
+	Action     string
+	TargetType string
+	TargetID   string
+	Limit      int
+	HasLimit   bool
+	Offset     int
+}
+
+// AuditStore is a strictly append-only persistence interface for admin audit entries.
+// By design, AuditStore exposes no update or delete methods.
+type AuditStore interface {
+	Append(ctx context.Context, entry AuditEntry) (AuditEntry, error)
+	Query(ctx context.Context, query AuditQuery, limit int) ([]AuditEntry, error)
+	Find(ctx context.Context, id int64) (AuditEntry, bool, error)
+}
+
+// MemoryAuditStore is a strictly append-only, race-free in-memory AuditStore.
+type MemoryAuditStore struct {
+	mu      sync.RWMutex
+	seq     int64
+	entries []AuditEntry
+}
+
+// NewMemoryAuditStore creates an empty MemoryAuditStore.
+func NewMemoryAuditStore() *MemoryAuditStore {
+	return &MemoryAuditStore{}
+}
+
+func (m *MemoryAuditStore) Append(_ context.Context, entry AuditEntry) (AuditEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seq++
+	entry.ID = m.seq
+	entry.Snapshot = cloneMap(entry.Snapshot)
+	m.entries = append(m.entries, entry)
+	out := entry
+	out.Snapshot = cloneMap(entry.Snapshot)
+	return out, nil
+}
+
+func (m *MemoryAuditStore) Query(_ context.Context, q AuditQuery, limit int) ([]AuditEntry, error) {
+	m.mu.RLock()
+	matched := make([]AuditEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		if q.ActorID != "" && e.ActorID != q.ActorID {
+			continue
+		}
+		if q.Action != "" && e.Action != q.Action {
+			continue
+		}
+		if q.TargetType != "" && e.TargetType != q.TargetType {
+			continue
+		}
+		if q.TargetID != "" && e.TargetID != q.TargetID {
+			continue
+		}
+		copied := e
+		copied.Snapshot = cloneMap(e.Snapshot)
+		matched = append(matched, copied)
+	}
+	m.mu.RUnlock()
+
+	// Order newest-first: CreatedAt DESC, ID DESC (matching laravel-rust-admin).
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+			return matched[i].CreatedAt.After(matched[j].CreatedAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(matched) {
+		return []AuditEntry{}, nil
+	}
+	end := offset + limit
+	if end > len(matched) {
+		end = len(matched)
+	}
+	return matched[offset:end], nil
+}
+
+func (m *MemoryAuditStore) Find(_ context.Context, id int64) (AuditEntry, bool, error) {
+	if id <= 0 {
+		return AuditEntry{}, false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, e := range m.entries {
+		if e.ID == id {
+			copied := e
+			copied.Snapshot = cloneMap(e.Snapshot)
+			return copied, true, nil
+		}
+	}
+	return AuditEntry{}, false, nil
+}
+
+// AuditLog is a strictly append-only service for recording and querying admin audit entries.
+type AuditLog struct {
+	cfg   Config
+	store AuditStore
+}
+
+// NewAuditLog creates an AuditLog backed by store (defaults to MemoryAuditStore when nil).
+func NewAuditLog(cfg Config, store AuditStore) (*AuditLog, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if store == nil {
+		store = NewMemoryAuditStore()
+	}
+	return &AuditLog{cfg: cfg, store: store}, nil
+}
+
+// Record validates and appends an immutable audit log entry.
+func (a *AuditLog) Record(ctx context.Context, input NewAuditEntry) (AuditEntry, error) {
+	if err := a.cfg.Validate(); err != nil {
+		return AuditEntry{}, err
+	}
+	if err := validateStrictID("actor_id", input.ActorID, maxIDLen); err != nil {
+		return AuditEntry{}, err
+	}
+	if err := validateStrictID("action", input.Action, maxIDLen); err != nil {
+		return AuditEntry{}, err
+	}
+	if err := validateStrictID("target_type", input.TargetType, maxTargetTypeLen); err != nil {
+		return AuditEntry{}, err
+	}
+	if err := validateStrictID("target_id", input.TargetID, maxIDLen); err != nil {
+		return AuditEntry{}, err
+	}
+	reason, err := validateOptionalReason("reason", input.Reason)
+	if err != nil {
+		return AuditEntry{}, err
+	}
+
+	snap := input.Snapshot
+	if snap == nil {
+		snap = map[string]any{}
+	}
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		return AuditEntry{}, invalidInput("invalid snapshot JSON: %v", err)
+	}
+	if len(snapBytes) > a.cfg.AuditMaxSnapshotBytes {
+		return AuditEntry{}, invalidInput("snapshot exceeds maximum size of %d bytes", a.cfg.AuditMaxSnapshotBytes)
+	}
+
+	nowFn := a.cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return a.store.Append(ctx, AuditEntry{
+		ActorID:    input.ActorID,
+		Action:     input.Action,
+		TargetType: input.TargetType,
+		TargetID:   input.TargetID,
+		Reason:     reason,
+		Snapshot:   snap,
+		CreatedAt:  nowFn(),
+	})
+}
+
+// Query lists immutable audit entries matching q, ordered newest-first.
+func (a *AuditLog) Query(ctx context.Context, q AuditQuery) ([]AuditEntry, error) {
+	if err := a.cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if (q.HasLimit && q.Limit <= 0) || q.Limit < 0 {
+		return nil, invalidInput("limit must be >= 1")
+	}
+	if q.Offset < 0 {
+		return nil, invalidInput("offset must be >= 0")
+	}
+	if q.ActorID != "" {
+		if err := validateStrictID("actor_id", q.ActorID, maxIDLen); err != nil {
+			return nil, err
+		}
+	}
+	if q.Action != "" {
+		if err := validateStrictID("action", q.Action, maxIDLen); err != nil {
+			return nil, err
+		}
+	}
+	if q.TargetType != "" {
+		if err := validateStrictID("target_type", q.TargetType, maxTargetTypeLen); err != nil {
+			return nil, err
+		}
+	}
+	if q.TargetID != "" {
+		if err := validateStrictID("target_id", q.TargetID, maxIDLen); err != nil {
+			return nil, err
+		}
+	}
+
+	limit := q.Limit
+	if limit == 0 {
+		limit = a.cfg.AuditDefaultPageSize
+	}
+	if limit > a.cfg.AuditMaxPageSize {
+		limit = a.cfg.AuditMaxPageSize
+	}
+	return a.store.Query(ctx, q, limit)
+}
+
+// Find returns a single immutable audit entry by ID.
+func (a *AuditLog) Find(ctx context.Context, id int64) (AuditEntry, bool, error) {
+	if id <= 0 {
+		return AuditEntry{}, false, nil
+	}
+	return a.store.Find(ctx, id)
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	if len(src) == 0 {
+		return map[string]any{}
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return map[string]any{}
+	}
+	return out
+}
