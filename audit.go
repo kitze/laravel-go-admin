@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -82,8 +83,14 @@ func (m *MemoryAuditStore) Query(ctx context.Context, q AuditQuery, limit int) (
 	}
 
 	m.mu.RLock()
-	matched := make([]AuditEntry, 0, len(m.entries))
-	for _, e := range m.entries {
+	var matched []AuditEntry
+	for idx, e := range m.entries {
+		if idx&255 == 255 {
+			if err := ctx.Err(); err != nil {
+				m.mu.RUnlock()
+				return nil, err
+			}
+		}
 		if q.ActorID != "" && e.ActorID != q.ActorID {
 			continue
 		}
@@ -99,6 +106,10 @@ func (m *MemoryAuditStore) Query(ctx context.Context, q AuditQuery, limit int) (
 		matched = append(matched, e)
 	}
 	m.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Order newest-first: CreatedAt DESC, ID DESC (matching laravel-rust-admin).
 	sort.Slice(matched, func(i, j int) bool {
@@ -272,8 +283,22 @@ func cloneMap(src map[string]any) map[string]any {
 	return out
 }
 
+type cloneVisitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
 func deepCloneAny(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch val := v.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128,
+		time.Time, json.Number:
+		return v
 	case map[string]any:
 		if val == nil {
 			return map[string]any(nil)
@@ -309,6 +334,94 @@ func deepCloneAny(v any) any {
 	case *time.Time:
 		return cloneTimePtr(val)
 	default:
-		return v
+		seen := make(map[cloneVisitKey]reflect.Value)
+		return deepCloneReflect(reflect.ValueOf(v), seen).Interface()
+	}
+}
+
+var timeType = reflect.TypeOf(time.Time{})
+
+func deepCloneReflect(rv reflect.Value, seen map[cloneVisitKey]reflect.Value) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
+	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		clonedElem := deepCloneReflect(rv.Elem(), seen)
+		out := reflect.New(rv.Type()).Elem()
+		out.Set(clonedElem)
+		return out
+
+	case reflect.Map:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		seen[key] = out
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := deepCloneReflect(iter.Key(), seen)
+			v := deepCloneReflect(iter.Value(), seen)
+			out.SetMapIndex(k, v)
+		}
+		return out
+
+	case reflect.Slice:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if existing, ok := seen[key]; ok && existing.Len() == rv.Len() {
+			return existing
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		seen[key] = out
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(deepCloneReflect(rv.Index(i), seen))
+		}
+		return out
+
+	case reflect.Array:
+		out := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(deepCloneReflect(rv.Index(i), seen))
+		}
+		return out
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		key := cloneVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+		out := reflect.New(rv.Type().Elem())
+		seen[key] = out
+		out.Elem().Set(deepCloneReflect(rv.Elem(), seen))
+		return out
+
+	case reflect.Struct:
+		if rv.Type() == timeType {
+			return rv
+		}
+		out := reflect.New(rv.Type()).Elem()
+		out.Set(rv)
+		for i := 0; i < rv.NumField(); i++ {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(deepCloneReflect(rv.Field(i), seen))
+			}
+		}
+		return out
+
+	default:
+		return rv
 	}
 }

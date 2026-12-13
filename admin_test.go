@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -359,16 +361,20 @@ func TestBanMiddlewareLaravelRoutesDiagnosticsAndOpsOverview(t *testing.T) {
 	}
 }
 
+var errActorLookupUnavailable = errors.New("db unavailable")
+
 type failingActorUserStore struct {
-	*admin.MemoryUserStore
+	admin.UserStore
 	failActorID string
+	actorCalls  atomic.Int32
 }
 
 func (f *failingActorUserStore) FindUser(ctx context.Context, userID string) (admin.User, bool, error) {
 	if userID == f.failActorID {
-		return admin.User{}, false, errors.New("db unavailable")
+		f.actorCalls.Add(1)
+		return admin.User{}, false, errActorLookupUnavailable
 	}
-	return f.MemoryUserStore.FindUser(ctx, userID)
+	return f.UserStore.FindUser(ctx, userID)
 }
 
 func TestSecurityAuditRegressions(t *testing.T) {
@@ -418,13 +424,16 @@ func TestSecurityAuditRegressions(t *testing.T) {
 		admin.User{ID: "admin_1", Role: "admin", Plan: "pro", CreatedAt: now},
 		admin.User{ID: "u_1", Role: "user", Plan: "free", CreatedAt: now},
 	)
-	errUsers := &failingActorUserStore{MemoryUserStore: baseUsers, failActorID: "admin_1"}
+	errUsers := &failingActorUserStore{UserStore: baseUsers, failActorID: "admin_1"}
 	errCfg := admin.DefaultConfig()
 	errCfg.UserStore = errUsers
 	errCfg.Now = func() time.Time { return now }
 	errSvc, _ := admin.NewService(errCfg)
-	if _, err := errSvc.SetUserRole(ctx, "admin_1", "owner_1", "user", "attack"); err == nil {
-		t.Fatalf("SetUserRole must not succeed when actor lookup fails")
+	if _, err := errSvc.SetUserRole(ctx, "admin_1", "owner_1", "user", "attack"); !errors.Is(err, errActorLookupUnavailable) {
+		t.Fatalf("SetUserRole err = %v, want errActorLookupUnavailable", err)
+	}
+	if errUsers.actorCalls.Load() == 0 {
+		t.Fatalf("expected overridden FindUser to be invoked for non-atomic UserStore")
 	}
 	if got, _, _ := baseUsers.FindUser(ctx, "owner_1"); got.Role != "owner" {
 		t.Fatalf("owner_1 role mutated on lookup error: %+v", got)
@@ -557,5 +566,229 @@ func TestSecurityAuditRegressions(t *testing.T) {
 	})
 	if traversalPassed || resp.Status == http.StatusOK {
 		t.Fatalf("path traversal /support/../dashboard bypassed ban middleware!")
+	}
+}
+
+type flakyBanProjectionUserStore struct {
+	admin.UserStore
+	failClearOnce atomic.Bool
+}
+
+func (s *flakyBanProjectionUserStore) UpdateUserBan(ctx context.Context, record admin.BanRecord, now time.Time) (admin.User, error) {
+	if !record.Banned && s.failClearOnce.CompareAndSwap(true, false) {
+		return admin.User{}, errors.New("transient user store error")
+	}
+	return s.UserStore.UpdateUserBan(ctx, record, now)
+}
+
+type panicOnceBanStore struct {
+	*admin.MemoryBanStore
+	panicOnce atomic.Bool
+}
+
+func (p *panicOnceBanStore) SetBan(ctx context.Context, record admin.BanRecord, now time.Time) error {
+	if p.panicOnce.CompareAndSwap(true, false) {
+		panic("ban store panic")
+	}
+	return p.MemoryBanStore.SetBan(ctx, record, now)
+}
+
+func TestDeepCloneTypedContainersMutexPanicSafetyAndSearchExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	type nestedNote struct {
+		Tag string
+	}
+
+	// 1. Deep clone isolates typed maps, typed slices, slices of maps, and struct pointers.
+	tags := map[string]string{"env": "prod"}
+	nums := []int{1, 2, 3}
+	note := &nestedNote{Tag: "initial"}
+	nested := []map[string]any{{"k": "v1"}}
+
+	users := admin.NewMemoryUserStore(admin.User{
+		ID:        "u_clone",
+		Role:      "user",
+		Plan:      "free",
+		CreatedAt: now,
+		Metadata: map[string]any{
+			"tags":   tags,
+			"nums":   nums,
+			"note":   note,
+			"nested": nested,
+		},
+	})
+	tags["env"] = "mutated"
+	nums[0] = 999
+	note.Tag = "mutated"
+	nested[0]["k"] = "mutated"
+
+	got, ok, err := users.FindUser(ctx, "u_clone")
+	if err != nil || !ok {
+		t.Fatalf("FindUser: (%v, %v)", ok, err)
+	}
+	if got.Metadata["tags"].(map[string]string)["env"] != "prod" ||
+		got.Metadata["nums"].([]int)[0] != 1 ||
+		got.Metadata["note"].(*nestedNote).Tag != "initial" ||
+		got.Metadata["nested"].([]map[string]any)[0]["k"] != "v1" {
+		t.Fatalf("deep clone retained caller references: %#v", got.Metadata)
+	}
+	// Mutating returned object also must not affect store.
+	got.Metadata["tags"].(map[string]string)["env"] = "caller-mutated"
+	got2, _, _ := users.FindUser(ctx, "u_clone")
+	if got2.Metadata["tags"].(map[string]string)["env"] != "prod" {
+		t.Fatalf("mutating returned User.Metadata leaked into store")
+	}
+
+	// 2. Store panic in BanUser releases banMu so subsequent operations do not deadlock.
+	panicBans := &panicOnceBanStore{MemoryBanStore: admin.NewMemoryBanStore()}
+	panicBans.panicOnce.Store(true)
+	curNow := now
+	cfg := admin.DefaultConfig()
+	cfg.UserStore = users
+	cfg.BanStore = panicBans
+	cfg.Now = func() time.Time { return curNow }
+	svc, err := admin.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = svc.BanUser(ctx, "admin_1", "u_clone", "test", nil)
+	}()
+	if !panicked {
+		t.Fatal("expected panic from panicOnceBanStore")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.BanUserFor(ctx, "admin_1", "u_clone", "temp", time.Minute)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("BanUserFor after recovered panic: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("banMu remained deadlocked after store panic")
+	}
+
+	// 3. SearchUsers reflects expired timed bans using Config.Now without calling CheckBan first.
+	curNow = now.Add(2 * time.Minute)
+	wantBanned := true
+	bannedPage, err := svc.SearchUsers(ctx, admin.UserSearchQuery{Banned: &wantBanned})
+	if err != nil || bannedPage.Total != 0 {
+		t.Fatalf("SearchUsers(Banned=true) after expiry = (%+v, %v), want Total=0", bannedPage, err)
+	}
+	wantNotBanned := false
+	unbannedPage, err := svc.SearchUsers(ctx, admin.UserSearchQuery{Banned: &wantNotBanned})
+	if err != nil || unbannedPage.Total != 1 || unbannedPage.Items[0].Banned {
+		t.Fatalf("SearchUsers(Banned=false) after expiry = (%+v, %v), want 1 unbanned item", unbannedPage, err)
+	}
+
+	// 4. Context cancellation in SearchUsers and MemoryAuditStore.Query.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.SearchUsers(canceledCtx, admin.UserSearchQuery{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SearchUsers canceled err = %v, want context.Canceled", err)
+	}
+	if _, err := svc.QueryAudit(canceledCtx, admin.AuditQuery{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("QueryAudit canceled err = %v, want context.Canceled", err)
+	}
+
+	// 5. Retryable expiry reconciliation recovers after transient UserStore failure.
+	flakyBase := admin.NewMemoryUserStore(admin.User{ID: "u_flaky", Role: "user", CreatedAt: now})
+	flakyUsers := &flakyBanProjectionUserStore{UserStore: flakyBase}
+	flakyNow := now
+	flakyCfg := admin.DefaultConfig()
+	flakyCfg.UserStore = flakyUsers
+	flakyCfg.Now = func() time.Time { return flakyNow }
+	flakySvc, err := admin.NewService(flakyCfg)
+	if err != nil {
+		t.Fatalf("flaky NewService: %v", err)
+	}
+	if _, err := flakySvc.BanUserFor(ctx, "admin_1", "u_flaky", "temp", time.Minute); err != nil {
+		t.Fatalf("BanUserFor: %v", err)
+	}
+	flakyUsers.failClearOnce.Store(true)
+	flakyNow = now.Add(2 * time.Minute)
+	if _, err := flakySvc.CheckBan(ctx, "u_flaky"); err == nil {
+		t.Fatal("expected first CheckBan projection update to fail")
+	}
+	// Second CheckBan retries pending reconciliation and converges User.Banned -> false.
+	if chk, err := flakySvc.CheckBan(ctx, "u_flaky"); err != nil || !chk.IsAllowed() {
+		t.Fatalf("second CheckBan = (%+v, %v)", chk, err)
+	}
+	if u, _, _ := flakyBase.FindUser(ctx, "u_flaky"); u.Banned {
+		t.Fatalf("expected u_flaky User.Banned to converge to false after retry")
+	}
+
+	// 6. Concurrent SetUserPlan produces a consistent audit transition chain.
+	planUsers := admin.NewMemoryUserStore(
+		admin.User{ID: "admin_1", Role: "admin", Plan: "pro", CreatedAt: now},
+		admin.User{ID: "u_plan", Role: "user", Plan: "free", CreatedAt: now},
+	)
+	planCfg := admin.DefaultConfig()
+	planCfg.UserStore = planUsers
+	planCfg.Now = func() time.Time { return now }
+	planSvc, _ := admin.NewService(planCfg)
+	var wg sync.WaitGroup
+	for _, plan := range []string{"starter", "pro"} {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			if _, err := planSvc.SetUserPlan(ctx, "admin_1", "u_plan", p, "upgrade"); err != nil {
+				t.Errorf("SetUserPlan(%s): %v", p, err)
+			}
+		}(plan)
+	}
+	wg.Wait()
+	entries, err := planSvc.QueryAudit(ctx, admin.AuditQuery{TargetID: "u_plan", Action: "user.plan.update"})
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("plan audit entries = (%d, %v)", len(entries), err)
+	}
+	prevs := map[string]int{}
+	for _, e := range entries {
+		prevs[fmt.Sprint(e.Snapshot["previousPlan"])]++
+	}
+	if prevs["free"] != 1 {
+		t.Fatalf("expected exactly one transition from 'free', got %+v", prevs)
+	}
+
+	// 7. OpsOverview rejects malformed currency codes and caps limited FlaggedOrders backing capacity.
+	amt := int64(500)
+	var manyFlagged []admin.FlaggedOrderItem
+	for i := range 200 {
+		manyFlagged = append(manyFlagged, admin.FlaggedOrderItem{
+			OrderID: fmt.Sprintf("ord_%03d", i), Currency: "USD", CreatedAt: int64(i),
+		})
+	}
+	ov := admin.SummarizeOpsOverviewLimited([]admin.SubscriptionMetricRow{
+		{PaidAmount: &amt, PaidCurrency: " usd ", Active: true},
+		{PaidAmount: &amt, PaidCurrency: "US", Active: true},
+		{PaidAmount: &amt, PaidCurrency: "123", Active: true},
+		{PaidAmount: &amt, PaidCurrency: "ZZZ", Active: true},
+		{PaidAmount: &amt, PaidCurrency: "UNKNOWN", Active: true},
+	}, manyFlagged, 1)
+	if len(ov.Revenue) != 1 || ov.Revenue[0].Currency != "USD" || ov.Revenue[0].Total != 500 || ov.UnverifiedAmounts != 4 {
+		t.Fatalf("currency validation failed: %+v", ov)
+	}
+	if len(ov.FlaggedOrders) != 1 || cap(ov.FlaggedOrders) != 1 || ov.FlaggedOrders[0].OrderID != "ord_199" {
+		t.Fatalf("limited flagged orders retained excess capacity or wrong item: len=%d cap=%d items=%+v", len(ov.FlaggedOrders), cap(ov.FlaggedOrders), ov.FlaggedOrders)
+	}
+
+	// 8. MemoryBanStore deletes entries on clear and expiry.
+	bs := admin.NewMemoryBanStore()
+	_ = bs.SetBan(ctx, admin.BanRecord{UserID: "u_del", Banned: true}, now)
+	_ = bs.ClearBan(ctx, "u_del", now)
+	if _, exists, _ := bs.GetBan(ctx, "u_del"); exists {
+		t.Fatal("expected ClearBan to delete record from MemoryBanStore")
 	}
 }

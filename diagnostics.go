@@ -269,6 +269,34 @@ type OpsOverview struct {
 	FlaggedOrders     []FlaggedOrderItem `json:"flaggedOrders"`
 }
 
+// iso4217Currencies is the active ISO 4217 currency code set used to validate revenue rows.
+var iso4217Currencies = map[string]struct{}{
+	"AED": {}, "AFN": {}, "ALL": {}, "AMD": {}, "ANG": {}, "AOA": {}, "ARS": {}, "AUD": {}, "AWG": {}, "AZN": {},
+	"BAM": {}, "BBD": {}, "BDT": {}, "BGN": {}, "BHD": {}, "BIF": {}, "BMD": {}, "BND": {}, "BOB": {}, "BRL": {},
+	"BSD": {}, "BTN": {}, "BWP": {}, "BYN": {}, "BZD": {}, "CAD": {}, "CDF": {}, "CHF": {}, "CLP": {}, "CNY": {},
+	"COP": {}, "CRC": {}, "CUP": {}, "CVE": {}, "CZK": {}, "DJF": {}, "DKK": {}, "DOP": {}, "DZD": {}, "EGP": {},
+	"ERN": {}, "ETB": {}, "EUR": {}, "FJD": {}, "FKP": {}, "GBP": {}, "GEL": {}, "GHS": {}, "GIP": {}, "GMD": {},
+	"GNF": {}, "GTQ": {}, "GYD": {}, "HKD": {}, "HNL": {}, "HTG": {}, "HUF": {}, "IDR": {}, "ILS": {}, "INR": {},
+	"IQD": {}, "IRR": {}, "ISK": {}, "JMD": {}, "JOD": {}, "JPY": {}, "KES": {}, "KGS": {}, "KHR": {}, "KMF": {},
+	"KPW": {}, "KRW": {}, "KWD": {}, "KYD": {}, "KZT": {}, "LAK": {}, "LBP": {}, "LKR": {}, "LRD": {}, "LSL": {},
+	"LYD": {}, "MAD": {}, "MDL": {}, "MGA": {}, "MKD": {}, "MMK": {}, "MNT": {}, "MOP": {}, "MRU": {}, "MUR": {},
+	"MVR": {}, "MWK": {}, "MXN": {}, "MYR": {}, "MZN": {}, "NAD": {}, "NGN": {}, "NIO": {}, "NOK": {}, "NPR": {},
+	"NZD": {}, "OMR": {}, "PAB": {}, "PEN": {}, "PGK": {}, "PHP": {}, "PKR": {}, "PLN": {}, "PYG": {}, "QAR": {},
+	"RON": {}, "RSD": {}, "RUB": {}, "RWF": {}, "SAR": {}, "SBD": {}, "SCR": {}, "SDG": {}, "SEK": {}, "SGD": {},
+	"SHP": {}, "SLE": {}, "SLL": {}, "SOS": {}, "SRD": {}, "SSP": {}, "STN": {}, "SVC": {}, "SYP": {}, "SZL": {},
+	"THB": {}, "TJS": {}, "TMT": {}, "TND": {}, "TOP": {}, "TRY": {}, "TTD": {}, "TWD": {}, "TZS": {}, "UAH": {},
+	"UGX": {}, "USD": {}, "UYU": {}, "UZS": {}, "VED": {}, "VES": {}, "VND": {}, "VUV": {}, "WST": {}, "XAF": {},
+	"XCD": {}, "XCG": {}, "XDR": {}, "XOF": {}, "XPF": {}, "YER": {}, "ZAR": {}, "ZMW": {}, "ZWL": {},
+}
+
+func isValidISOCurrency(code string) bool {
+	if len(code) != 3 {
+		return false
+	}
+	_, ok := iso4217Currencies[code]
+	return ok
+}
+
 // SummarizeOpsOverview performs pure deterministic aggregation over subscriptions and flagged orders.
 func SummarizeOpsOverview(subscriptions []SubscriptionMetricRow, flaggedOrders []FlaggedOrderItem) OpsOverview {
 	var (
@@ -292,7 +320,7 @@ func SummarizeOpsOverview(subscriptions []SubscriptionMetricRow, flaggedOrders [
 		}
 
 		curr := strings.ToUpper(strings.TrimSpace(row.PaidCurrency))
-		if row.PaidAmount != nil && *row.PaidAmount >= 0 && curr != "" {
+		if row.PaidAmount != nil && *row.PaidAmount >= 0 && isValidISOCurrency(curr) {
 			amt := *row.PaidAmount
 			entry, ok := revMap[curr]
 			cat := strings.TrimSpace(row.Category)
@@ -357,7 +385,9 @@ func SummarizeOpsOverview(subscriptions []SubscriptionMetricRow, flaggedOrders [
 func SummarizeOpsOverviewLimited(subscriptions []SubscriptionMetricRow, flaggedOrders []FlaggedOrderItem, maxFlagged int) OpsOverview {
 	ov := SummarizeOpsOverview(subscriptions, flaggedOrders)
 	if maxFlagged >= 0 && len(ov.FlaggedOrders) > maxFlagged {
-		ov.FlaggedOrders = ov.FlaggedOrders[:maxFlagged]
+		limited := make([]FlaggedOrderItem, maxFlagged)
+		copy(limited, ov.FlaggedOrders[:maxFlagged])
+		ov.FlaggedOrders = limited
 	}
 	return ov
 }

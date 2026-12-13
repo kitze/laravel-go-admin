@@ -137,20 +137,36 @@ func (m *MemoryUserStore) FindUser(_ context.Context, userID string) (User, bool
 	return cloneUser(u), true, nil
 }
 
-func (m *MemoryUserStore) SearchUsers(_ context.Context, rawQuery UserSearchQuery) (UserPage, error) {
+func (m *MemoryUserStore) SearchUsers(ctx context.Context, rawQuery UserSearchQuery) (UserPage, error) {
+	return m.searchUsersAt(ctx, rawQuery, time.Now().UTC())
+}
+
+func (m *MemoryUserStore) searchUsersAt(ctx context.Context, rawQuery UserSearchQuery, now time.Time) (UserPage, error) {
+	if err := ctx.Err(); err != nil {
+		return UserPage{}, err
+	}
 	q := rawQuery.Normalize(25, 200)
 	needle := strings.ToLower(q.Query)
 
 	m.mu.RLock()
-	matched := make([]User, 0, len(m.users))
+	var matched []User
+	iter := 0
 	for _, u := range m.users {
+		if iter&255 == 255 {
+			if err := ctx.Err(); err != nil {
+				m.mu.RUnlock()
+				return UserPage{}, err
+			}
+		}
+		iter++
 		if q.Role != "" && !strings.EqualFold(u.Role, q.Role) {
 			continue
 		}
 		if q.Plan != "" && !strings.EqualFold(u.Plan, q.Plan) {
 			continue
 		}
-		if q.Banned != nil && u.Banned != *q.Banned {
+		effectiveBanned := u.Banned && (u.BanExpiresAt == nil || u.BanExpiresAt.After(now))
+		if q.Banned != nil && effectiveBanned != *q.Banned {
 			continue
 		}
 		if needle != "" {
@@ -160,9 +176,18 @@ func (m *MemoryUserStore) SearchUsers(_ context.Context, rawQuery UserSearchQuer
 				continue
 			}
 		}
-		matched = append(matched, cloneUser(u))
+		if u.Banned && !effectiveBanned {
+			u.Banned = false
+			u.BanReason = ""
+			u.BanExpiresAt = nil
+		}
+		matched = append(matched, u)
 	}
 	m.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return UserPage{}, err
+	}
 
 	sort.Slice(matched, func(i, j int) bool {
 		var cmp int
@@ -209,7 +234,9 @@ func (m *MemoryUserStore) SearchUsers(_ context.Context, rawQuery UserSearchQuer
 		end = total
 	}
 	items := make([]User, end-start)
-	copy(items, matched[start:end])
+	for i := start; i < end; i++ {
+		items[i-start] = cloneUser(matched[i])
+	}
 
 	return UserPage{
 		Items:     items,
@@ -220,6 +247,48 @@ func (m *MemoryUserStore) SearchUsers(_ context.Context, rawQuery UserSearchQuer
 		HasPrev:   page > 1,
 		HasNext:   page < pageCount,
 	}, nil
+}
+
+// AtomicPlanUpdater is an optional UserStore extension that verifies actor/target
+// role hierarchy and updates the target's plan atomically under a single lock/transaction,
+// returning the exact previous plan for audit logging.
+type AtomicPlanUpdater interface {
+	UpdateUserPlanChecked(
+		ctx context.Context,
+		actorID, targetID, newPlan string,
+		now time.Time,
+		roleRank func(string) (int, bool),
+	) (previousPlan string, updated User, err error)
+}
+
+func (m *MemoryUserStore) UpdateUserPlanChecked(
+	_ context.Context,
+	actorID, targetID, newPlan string,
+	now time.Time,
+	roleRank func(string) (int, bool),
+) (string, User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target, ok := m.users[targetID]
+	if !ok {
+		return "", User{}, ErrNotFound
+	}
+	if actorID != targetID {
+		if actor, actorFound := m.users[actorID]; actorFound && roleRank != nil {
+			actorRank, aOk := roleRank(actor.Role)
+			targetRank, tOk := roleRank(target.Role)
+			if !aOk || !tOk || targetRank >= actorRank {
+				return "", User{}, ErrHigherRoleTarget
+			}
+		}
+	}
+
+	prevPlan := target.Plan
+	target.Plan = newPlan
+	target.UpdatedAt = now
+	m.users[targetID] = target
+	return prevPlan, cloneUser(target), nil
 }
 
 // AtomicRoleUpdater is an optional UserStore extension that verifies actor/target
@@ -397,9 +466,7 @@ func (m *MemoryBanStore) SetBan(_ context.Context, record BanRecord, _ time.Time
 func (m *MemoryBanStore) ClearBan(_ context.Context, userID string, _ time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.bans[userID]; ok {
-		m.bans[userID] = BanRecord{UserID: userID, Banned: false}
-	}
+	delete(m.bans, userID)
 	return nil
 }
 
@@ -411,7 +478,7 @@ func (m *MemoryBanStore) CheckBan(_ context.Context, userID string, now time.Tim
 		return BanCheck{Status: BanAllowed}, nil
 	}
 	if rec.IsExpired(now) {
-		m.bans[userID] = BanRecord{UserID: userID, Banned: false}
+		delete(m.bans, userID)
 		return BanCheck{Status: BanExpiredCleared}, nil
 	}
 	copied := rec
@@ -459,6 +526,7 @@ type EnforceUserBan struct {
 	store            BanStore
 	resolver         func(r *web.Request) (string, error)
 	onExpired        func(ctx context.Context, userID string, now time.Time)
+	onAllowed        func(ctx context.Context, userID string, now time.Time)
 	sessionUserIDKey string
 	exemptPaths      []string
 	redirectURL      string
@@ -549,6 +617,8 @@ func (m *EnforceUserBan) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 	if check.Status == BanExpiredCleared && m.onExpired != nil {
 		m.onExpired(r, userID, now)
+	} else if check.Status == BanAllowed && m.onAllowed != nil {
+		m.onAllowed(r, userID, now)
 	}
 	if check.IsAllowed() || check.Record == nil {
 		return next(r)

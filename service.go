@@ -15,16 +15,17 @@ import (
 // Service is the unified admin facade and Laravel Package composing user management,
 // bans, session-backed impersonation, append-only audit logs, and runtime diagnostics.
 type Service struct {
-	configure     []func(*Config)
-	mu            sync.RWMutex
-	banMu         sync.Mutex
-	cfg           Config
-	users         UserStore
-	bans          BanStore
-	audit         *AuditLog
-	impersonation *ImpersonationManager
-	diagnostics   *Diagnostics
-	now           func() time.Time
+	configure       []func(*Config)
+	mu              sync.RWMutex
+	banMu           sync.Mutex
+	pendingBanClear map[string]struct{}
+	cfg             Config
+	users           UserStore
+	bans            BanStore
+	audit           *AuditLog
+	impersonation   *ImpersonationManager
+	diagnostics     *Diagnostics
+	now             func() time.Time
 }
 
 var _ laravel.Package = (*Service)(nil)
@@ -176,34 +177,67 @@ func (s *Service) BanMiddleware() *EnforceUserBan {
 	cfg, _, bans, _, _, _, _ := s.snapshot()
 	mw := NewEnforceUserBan(bans, cfg)
 	mw.onExpired = func(ctx context.Context, userID string, now time.Time) {
-		s.reconcileExpiredBan(ctx, userID, now)
+		_ = s.reconcileExpiredBan(ctx, userID, now)
+	}
+	mw.onAllowed = func(ctx context.Context, userID string, now time.Time) {
+		if s.hasPendingBanClear(userID) {
+			_ = s.reconcileExpiredBan(ctx, userID, now)
+		}
 	}
 	return mw
 }
 
-func (s *Service) reconcileExpiredBan(ctx context.Context, userID string, now time.Time) {
+func (s *Service) markPendingBanClearLocked(userID string) {
+	if s.pendingBanClear == nil {
+		s.pendingBanClear = make(map[string]struct{})
+	}
+	s.pendingBanClear[userID] = struct{}{}
+}
+
+func (s *Service) clearPendingBanClearLocked(userID string) {
+	delete(s.pendingBanClear, userID)
+}
+
+func (s *Service) hasPendingBanClear(userID string) bool {
+	s.banMu.Lock()
+	defer s.banMu.Unlock()
+	_, ok := s.pendingBanClear[userID]
+	return ok
+}
+
+func (s *Service) reconcileExpiredBan(ctx context.Context, userID string, now time.Time) error {
 	_, users, bans, _, _, _, _ := s.snapshot()
 	if users == nil || bans == nil {
-		return
+		return nil
 	}
 	s.banMu.Lock()
 	defer s.banMu.Unlock()
 	// Re-check current ban state under banMu so an expiry cleanup cannot clobber a newer ban.
 	rec, ok, err := bans.GetBan(ctx, userID)
 	if err != nil {
-		return
+		s.markPendingBanClearLocked(userID)
+		return err
 	}
 	if ok && rec.IsActive(now) {
-		return
+		s.clearPendingBanClearLocked(userID)
+		return nil
 	}
-	_, _ = users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now)
+	if _, err := users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now); err != nil && !errors.Is(err, ErrNotFound) {
+		s.markPendingBanClearLocked(userID)
+		return err
+	}
+	s.clearPendingBanClearLocked(userID)
+	return nil
 }
 
 // User search & mutations ------------------------------------------------------------------------
 
 // SearchUsers searches, filters, and paginates users via the configured UserStore.
 func (s *Service) SearchUsers(ctx context.Context, query UserSearchQuery) (UserPage, error) {
-	_, users, _, _, _, _, _ := s.snapshot()
+	_, users, _, _, _, _, nowFn := s.snapshot()
+	if mem, ok := users.(*MemoryUserStore); ok {
+		return mem.searchUsersAt(ctx, query, nowFn())
+	}
 	return users.SearchUsers(ctx, query)
 }
 
@@ -319,22 +353,36 @@ func (s *Service) SetUserPlan(ctx context.Context, actorID, targetID, newPlan, r
 		return User{}, err
 	}
 
-	target, ok, err := users.FindUser(ctx, targetID)
-	if err != nil {
-		return User{}, err
-	}
-	if !ok {
-		return User{}, ErrNotFound
-	}
-	if actorID != targetID {
-		if err := checkActorOverTarget(ctx, cfg, users, actorID, target); err != nil {
+	cleanPlan := strings.TrimSpace(newPlan)
+	now := nowFn()
+
+	var (
+		prevPlan string
+		updated  User
+	)
+	if atomicStore, ok := users.(AtomicPlanUpdater); ok {
+		prevPlan, updated, err = atomicStore.UpdateUserPlanChecked(ctx, actorID, targetID, cleanPlan, now, cfg.roleRank)
+		if err != nil {
 			return User{}, err
 		}
-	}
-
-	updated, err := users.UpdateUserPlan(ctx, targetID, strings.TrimSpace(newPlan), nowFn())
-	if err != nil {
-		return User{}, err
+	} else {
+		target, ok, err := users.FindUser(ctx, targetID)
+		if err != nil {
+			return User{}, err
+		}
+		if !ok {
+			return User{}, ErrNotFound
+		}
+		if actorID != targetID {
+			if err := checkActorOverTarget(ctx, cfg, users, actorID, target); err != nil {
+				return User{}, err
+			}
+		}
+		prevPlan = target.Plan
+		updated, err = users.UpdateUserPlan(ctx, targetID, cleanPlan, now)
+		if err != nil {
+			return User{}, err
+		}
 	}
 	if _, err := audit.Record(ctx, NewAuditEntry{
 		ActorID:    actorID,
@@ -343,7 +391,7 @@ func (s *Service) SetUserPlan(ctx context.Context, actorID, targetID, newPlan, r
 		TargetID:   targetID,
 		Reason:     cleanReason,
 		Snapshot: map[string]any{
-			"previousPlan": target.Plan,
+			"previousPlan": prevPlan,
 			"newPlan":      updated.Plan,
 		},
 	}); err != nil {
@@ -395,14 +443,20 @@ func (s *Service) BanUser(ctx context.Context, actorID, targetID, reason string,
 		BanExpiresAt: cloneTimePtr(expiresAt),
 	}
 
-	s.banMu.Lock()
-	err = bans.SetBan(ctx, rec, now)
-	if err == nil && users != nil {
-		if _, syncErr := users.UpdateUserBan(ctx, rec, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
-			err = syncErr
+	err = func() error {
+		s.banMu.Lock()
+		defer s.banMu.Unlock()
+		if err := bans.SetBan(ctx, rec, now); err != nil {
+			return err
 		}
-	}
-	s.banMu.Unlock()
+		s.clearPendingBanClearLocked(targetID)
+		if users != nil {
+			if _, syncErr := users.UpdateUserBan(ctx, rec, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+				return syncErr
+			}
+		}
+		return nil
+	}()
 	if err != nil {
 		return BanRecord{}, err
 	}
@@ -468,14 +522,21 @@ func (s *Service) UnbanUser(ctx context.Context, actorID, targetID, reason strin
 	}
 
 	now := nowFn()
-	s.banMu.Lock()
-	err = bans.ClearBan(ctx, targetID, now)
-	if err == nil && users != nil {
-		if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: targetID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
-			err = syncErr
+	err = func() error {
+		s.banMu.Lock()
+		defer s.banMu.Unlock()
+		if err := bans.ClearBan(ctx, targetID, now); err != nil {
+			return err
 		}
-	}
-	s.banMu.Unlock()
+		if users != nil {
+			if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: targetID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+				s.markPendingBanClearLocked(targetID)
+				return syncErr
+			}
+		}
+		s.clearPendingBanClearLocked(targetID)
+		return nil
+	}()
 	if err != nil {
 		return err
 	}
@@ -503,14 +564,27 @@ func (s *Service) CheckBan(ctx context.Context, userID string) (BanCheck, error)
 		return BanCheck{}, err
 	}
 	now := nowFn()
-	s.banMu.Lock()
-	check, err := bans.CheckBan(ctx, userID, now)
-	if err == nil && check.Status == BanExpiredCleared && users != nil {
-		if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
-			err = syncErr
+	var (
+		check BanCheck
+		err   error
+	)
+	func() {
+		s.banMu.Lock()
+		defer s.banMu.Unlock()
+		check, err = bans.CheckBan(ctx, userID, now)
+		if err != nil || users == nil {
+			return
 		}
-	}
-	s.banMu.Unlock()
+		_, pendingRetry := s.pendingBanClear[userID]
+		if check.Status == BanExpiredCleared || (check.Status == BanAllowed && pendingRetry) {
+			if _, syncErr := users.UpdateUserBan(ctx, BanRecord{UserID: userID, Banned: false}, now); syncErr != nil && !errors.Is(syncErr, ErrNotFound) {
+				s.markPendingBanClearLocked(userID)
+				err = syncErr
+				return
+			}
+			s.clearPendingBanClearLocked(userID)
+		}
+	}()
 	return check, err
 }
 
